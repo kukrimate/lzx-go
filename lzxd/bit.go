@@ -1,5 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
-
+// SPDX-License-Identifier: GPL-2.0-only
 package lzxd
 
 type bitReader struct {
@@ -10,12 +9,29 @@ type bitReader struct {
 	bitAvail int
 }
 
-func newBitReader(comp []byte) *bitReader {
-	return &bitReader{comp, 0, 0, 0}
+func newBitReader(comp []byte) bitReader {
+	return bitReader{comp, 0, 0, 0}
 }
 
-func (br *bitReader) peekBits(n int) uint32 {
-	if n > br.bitAvail && br.compOffset+1 < len(br.comp) {
+// We set the upper access limit such that it is independent of the current
+// bit buffer state:
+//   - If there is 0 bits in the bit buffer, we can allow two iterations of
+//     the loop below, reading 16 bits both times, filling up the 32-bit bit
+//     buffer completely.
+//   - If there is >0 and <17 bits in the bit buffer, we can only allow one
+//     iteration of the loop below, because we read 16 bits at a time and thus
+//     need 16 bits of room for a read.
+//     In the worst case, when we have 1 existing bit in the bit buffer, this
+//     means we end up with 17 bits without the ability to read more.
+//   - If there are >=17 bits in the bit buffer, we are not able to read in
+//     more bits, but the presence of at least 17 bits is already satisified.
+const maxBitAccess = 17
+
+func (br *bitReader) peekBits(n int) int {
+	if n > maxBitAccess {
+		panic("cannot guarantee access to more than 17 bits in one operation")
+	}
+	for n > br.bitAvail && br.compOffset+1 < len(br.comp) {
 		// Get some bytes
 		b := br.comp[br.compOffset : br.compOffset+2]
 		br.compOffset += 2
@@ -24,10 +40,13 @@ func (br *bitReader) peekBits(n int) uint32 {
 		br.bitBuf |= (uint32(b[1])<<8 | uint32(b[0])) << (16 - br.bitAvail)
 		br.bitAvail += 16
 	}
-	return br.bitBuf >> (32 - n)
+	return int(br.bitBuf >> (32 - n))
 }
 
 func (br *bitReader) eatBits(n int) {
+	if n > maxBitAccess {
+		panic("cannot guarantee access to more than 17 bits in one operation")
+	}
 	if n > br.bitAvail {
 		panic("cannot eat more bits than available")
 	}
@@ -35,7 +54,7 @@ func (br *bitReader) eatBits(n int) {
 	br.bitAvail -= n
 }
 
-func (br *bitReader) getBits(n int) uint32 {
+func (br *bitReader) getBits(n int) int {
 	tmp := br.peekBits(n)
 	br.eatBits(n)
 	return tmp
