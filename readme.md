@@ -1,6 +1,7 @@
 # lzx-go
 
-A complete Go implementation of Microsoft's LZX format.
+A complete Go implementation of Microsoft's LZX format, and of the cabinet
+format.
 
 ## lzxd
 
@@ -42,6 +43,23 @@ for _, out := range c.Flush() {
 	// ...
 }
 ```
+
+## cab
+
+The cab package reads and writes cabinets. They are written in the same layout
+as `cabinet.dll`. Folders can be
+uncompressed or LZX compressed, and are written one per cabinet. MSZIP and
+Quantum compression, and cabinet sets spanning multiple files, are not
+supported.
+
+## Tools
+
+`tools/cab` lists, creates, extracts and tests cabinets:
+
+    go run ./tools/cab l file.cab
+    go run ./tools/cab n [-m LZX:<15-21>|NONE] [-p] [-r] file.cab files...
+    go run ./tools/cab x [-d dir] file.cab
+    go run ./tools/cab t file.cab
 
 ## Testing
 
