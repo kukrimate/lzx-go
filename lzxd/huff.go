@@ -1,54 +1,55 @@
 // SPDX-License-Identifier: GPL-2.0-only
 package lzxd
 
-// Decode a symbol using a decoding table
 func huffRead[T uint8 | uint16](br *bitReader, lengths []uint8, table []T) int {
 	sym := table[br.peekBits(16)]
 	br.eatBits(int(lengths[sym]))
 	return int(sym)
 }
 
-// Create a decoding table from the bit lengths of a canonical huffman tree
-func makeTable[T uint8 | uint16](lengths []uint8, table []T) {
+// Create a decoding table from the bit lengths of a canonical huffman tree.
+// Returns false if the bit lengths do not describe a complete tree. An empty
+// tree decodes to symbol 0 without consuming any bits.
+func makeTable[T uint8 | uint16](lengths []uint8, table []T) bool {
 	var count [17]int
 	var pos [18]int
 
-	// Count number of codes with each bit length
 	for _, length := range lengths {
 		count[length] += 1
 	}
 
-	// Figure out start position of each bit length
 	for i := 1; i <= 16; i++ {
 		pos[i+1] = pos[i] + count[i]<<(16-i)
 	}
+	if pos[17] == 0 {
+		clear(table)
+		return true
+	}
+	if pos[17] != len(table) {
+		return false
+	}
 
-	// Write code book
 	for sym, length := range lengths {
 		if length == 0 {
 			continue
 		}
-		// Calculate next position
 		newpos := pos[length] + 1<<(16-length)
-		// Fill entries for code
 		for i := pos[length]; i < newpos; i++ {
 			table[i] = T(sym)
 		}
-		// Move position
 		pos[length] = newpos
 	}
+	return true
 }
 
-// Read bit lengths stored in LZX format
-func (d *Lzxd) readBitLengths(br *bitReader, lengths []uint8) {
-	// Read pre-tree bit lengths
+func (d *Lzxd) readBitLengths(br *bitReader, lengths []uint8) bool {
 	for i := range d.preLens {
 		d.preLens[i] = uint8(br.getBits(4))
 	}
-	// Make table for pre tree
-	makeTable(d.preLens[:], d.preTable[:])
+	if !makeTable(d.preLens[:], d.preTable[:]) {
+		return false
+	}
 
-	// Read bit lengths
 	for i := 0; i < len(lengths); {
 		sym := huffRead(br, d.preLens[:], d.preTable[:])
 		switch sym {
@@ -64,14 +65,19 @@ func (d *Lzxd) readBitLengths(br *bitReader, lengths []uint8) {
 			}
 		case 19: // getBits(1)+4 times symbol
 			cnt := min(br.getBits(1)+4, len(lengths)-i)
-			sym = (int(lengths[i]) - huffRead(br, d.preLens[:], d.preTable[:]) + 17) % 17
+			sym = huffRead(br, d.preLens[:], d.preTable[:])
+			if sym > 16 {
+				return false
+			}
+			sym = (int(lengths[i]) - sym + 17) % 17
 			for ; cnt > 0; cnt-- {
 				lengths[i] = uint8(sym)
 				i++
 			}
-		default: // symbol
+		default:
 			lengths[i] = uint8((int(lengths[i]) - sym + 17) % 17)
 			i++
 		}
 	}
+	return !br.overrun()
 }

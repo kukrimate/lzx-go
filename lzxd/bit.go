@@ -7,10 +7,13 @@ type bitReader struct {
 
 	bitBuf   uint32
 	bitAvail int
+
+	// Number of zero bits appended past the end of the input
+	padBits int
 }
 
 func newBitReader(comp []byte) bitReader {
-	return bitReader{comp, 0, 0, 0}
+	return bitReader{comp: comp}
 }
 
 // We set the upper access limit such that it is independent of the current
@@ -31,13 +34,15 @@ func (br *bitReader) peekBits(n int) int {
 	if n > maxBitAccess {
 		panic("cannot guarantee access to more than 17 bits in one operation")
 	}
-	for n > br.bitAvail && br.compOffset+1 < len(br.comp) {
-		// Get some bytes
-		b := br.comp[br.compOffset : br.compOffset+2]
-		br.compOffset += 2
-
-		// Fill bit buffer
-		br.bitBuf |= (uint32(b[1])<<8 | uint32(b[0])) << (16 - br.bitAvail)
+	for n > br.bitAvail {
+		if br.compOffset+1 < len(br.comp) {
+			b := br.comp[br.compOffset : br.compOffset+2]
+			br.compOffset += 2
+			br.bitBuf |= (uint32(b[1])<<8 | uint32(b[0])) << (16 - br.bitAvail)
+		} else {
+			// Past the end of the input, read zeros
+			br.padBits += 16
+		}
 		br.bitAvail += 16
 	}
 	return int(br.bitBuf >> (32 - n))
@@ -58,4 +63,9 @@ func (br *bitReader) getBits(n int) int {
 	tmp := br.peekBits(n)
 	br.eatBits(n)
 	return tmp
+}
+
+// Have we consumed bits past the end of the input?
+func (br *bitReader) overrun() bool {
+	return br.padBits > br.bitAvail
 }

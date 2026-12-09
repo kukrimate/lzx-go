@@ -3,27 +3,13 @@ package lzxd
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+
+	"github.com/kukrimate/lzx-go/internal/lzx"
 )
 
-const (
-	blockTypeVerbatim     = 1
-	blockTypeAligned      = 2
-	blockTypeUncompressed = 3
-)
-
-const maxPositionSlots = 51
-
-var extraBits = [maxPositionSlots]int{
-	0, 0, 0, 0, 1, 1, 2, 2,
-	3, 3, 4, 4, 5, 5, 6, 6,
-	7, 7, 8, 8, 9, 9, 10, 10,
-	11, 11, 12, 12, 13, 13, 14, 14,
-	15, 15, 16, 16, 17, 17, 17, 17,
-	17, 17, 17, 17, 17, 17, 17, 17,
-	17, 17, 17,
-}
-
-var basePosition = [maxPositionSlots]int{
+var basePosition = [lzx.MaxPositionSlots]int{
 	0, 1, 2, 3, 4, 6, 8, 12,
 	16, 24, 32, 48, 64, 96, 128, 192,
 	256, 384, 512, 768, 1024, 1536, 2048, 3072,
@@ -33,39 +19,47 @@ var basePosition = [maxPositionSlots]int{
 	1835008, 1966080, 2097152,
 }
 
-// LZX decompressor
+// ErrCorrupt is returned when the compressed data is invalid.
+// The decompressor state is undefined afterwards.
+var ErrCorrupt = errors.New("lzxd: corrupt input")
+
+// Called on notable decoder events, used to check test coverage
+var traceHook func(event string)
+
+func trace(event string) {
+	if traceHook != nil {
+		traceHook(event)
+	}
+}
+
 type Lzxd struct {
-	// Compression window
 	windowSize int
 	windowPos  int
 	window     []byte
 
-	// Number of position slots needed for this window size
 	numPositionSlots int
-
-	// Repeated offsets (R0, R1, R2 values)
-	repOff [3]int
+	repOff           [3]int
 
 	// Did we have the first DecompressChunk() call? (to track if we need to read intelFileSize)
 	hadFirstDecCall bool
 	// File size for E8 translation (0 means intel translation disabled)
-	intelFileSize int
-	// File offset for E8 translation
-	intelOffset int
+	intelFileSize uint32
+	// Position of the current chunk for E8 translation
+	intelPos uint32
+	// Could any E8 bytes have been output yet?
+	intelStarted bool
+	// Number of chunks decompressed so far
+	numChunks int
 
-	// Current LZX block
-	blockType         int
-	blockSize         int
-	blockRemSize      int
-	blockCanContainE8 bool
+	blockType    int
+	blockSize    int
+	blockRemSize int
 
-	// Huffman bit lengths
 	alignedLens [8]uint8
 	preLens     [20]uint8
-	mainLens    [256 + maxPositionSlots*8]uint8
-	secLens     [249]uint8
+	mainLens    [lzx.MaxMainElements]uint8
+	secLens     [lzx.NumSecondaryLengths]uint8
 
-	// Huffman decode tables
 	alignedTable [1 << 16]uint8
 	preTable     [1 << 16]uint8
 	mainTable    [1 << 16]uint16
@@ -80,23 +74,25 @@ func NewDecompressor(windowSize int) (d Lzxd) {
 	d.windowSize = windowSize
 	d.windowPos = 0
 	d.window = make([]byte, windowSize)
-	for pos := 0; pos < d.windowSize; pos += 1 << extraBits[d.numPositionSlots] {
-		d.numPositionSlots++
-	}
+	d.numPositionSlots = lzx.NumPositionSlots(windowSize)
 	for i := range d.repOff {
 		d.repOff[i] = 1
 	}
 	return
 }
 
-// Maximum size of a single decompressed LZX chunk.
-const ChunkSize = 0x8000
+// Uncompressed size of a full LZX chunk. Only the final chunk may be smaller.
+const ChunkSize = lzx.ChunkSize
 
 // DecompressChunk decompresses a single chunk of LZX compressed data into the provided buffer.
 // The length of dec must be exactly ChunkSize, except for the final chunk which may be smaller.
+// A chunk running past the end of the window after a smaller one is reported as ErrCorrupt.
 func (d *Lzxd) DecompressChunk(comp []byte, dec []byte) error {
 	if len(dec) > ChunkSize {
 		panic("decompressed chunk size is invalid")
+	}
+	if d.windowPos+len(dec) > d.windowSize {
+		return ErrCorrupt
 	}
 
 	br := newBitReader(comp)
@@ -107,45 +103,44 @@ func (d *Lzxd) DecompressChunk(comp []byte, dec []byte) error {
 		d.hadFirstDecCall = true
 		if br.getBits(1) > 0 {
 			tmp := br.getBits(16)
-			d.intelFileSize = tmp<<16 | br.getBits(16)
+			d.intelFileSize = uint32(tmp<<16 | br.getBits(16))
 		}
 	}
 
-	for br.compOffset < len(comp) || decOffset < len(dec) {
+	for decOffset < len(dec) {
 		// End of the current block?
 		if d.blockRemSize == 0 {
 			// If the previous block was an odd length uncompressed block,
 			// we need to align the input
-			if d.blockType == blockTypeUncompressed && d.blockSize%2 > 0 {
-				if br.compOffset >= len(comp) {
-					panic("input overrun")
+			if d.blockType == lzx.BlockTypeUncompressed && d.blockSize%2 > 0 {
+				if br.compOffset == 0 {
+					trace("pad at chunk start")
 				}
 				br.compOffset++
 			}
-
-			// Can we read a new block header now?
-			if br.compOffset < len(comp) {
-				d.readBlockHeader(&br)
+			if err := d.readBlockHeader(&br); err != nil {
+				return err
 			}
+			if decOffset > 0 {
+				trace("block starts mid chunk")
+			}
+			continue
 		}
 
 		// Decompress bytes from the current block
-		decOffset += d.readDecompressedBytes(&br, dec[decOffset:])
+		n, err := d.readDecompressedBytes(&br, dec[decOffset:])
+		if err != nil {
+			return err
+		}
+		decOffset += n
 	}
 
-	if br.compOffset < len(comp) {
-		panic("didnt consume all of a chunk")
-	}
-	if br.bitBuf != 0 {
-		panic("more than padding bits left over")
-	}
-	if decOffset < len(dec) {
-		panic("didnt write the exact amount of bytes")
+	if br.overrun() {
+		return ErrCorrupt
 	}
 
-	if d.intelFileSize > 0 {
-		d.postProcessIntel(dec)
-	}
+	d.postProcessIntel(dec)
+	d.numChunks++
 
 	// Finishing a chunk can wrap the window position
 	d.windowPos &= d.windowSize - 1
@@ -153,70 +148,76 @@ func (d *Lzxd) DecompressChunk(comp []byte, dec []byte) error {
 	return nil
 }
 
-// Read a block header
-func (d *Lzxd) readBlockHeader(br *bitReader) {
-	// Read type and size
+func (d *Lzxd) readBlockHeader(br *bitReader) error {
 	d.blockType = br.getBits(3)
 	blockSizeHigh := br.getBits(16)
 	d.blockSize = blockSizeHigh<<8 | br.getBits(8)
 	d.blockRemSize = d.blockSize
 
-	// fmt.Printf("Block type %d block size %d\n", d.blockType, d.blockSize)
-
-	// Read trees
 	switch d.blockType {
-	case blockTypeAligned:
-		// Read aligned offset tree
+	case lzx.BlockTypeAligned:
 		for i := range d.alignedLens[:] {
 			d.alignedLens[i] = uint8(br.getBits(3))
 		}
-		// Make aligned offset decode table
-		makeTable(d.alignedLens[:], d.alignedTable[:])
-		// Read main and lengths trees the same way as verbatim block
+		if !makeTable(d.alignedLens[:], d.alignedTable[:]) {
+			return ErrCorrupt
+		}
 		fallthrough
-	case blockTypeVerbatim:
-		// Read main tree
-		d.readBitLengths(br, d.mainLens[:256])
-		d.readBitLengths(br, d.mainLens[256:256+d.numPositionSlots*8])
-		// Make main decode table
-		makeTable(d.mainLens[:256+d.numPositionSlots*8], d.mainTable[:])
+	case lzx.BlockTypeVerbatim:
+		if !d.readBitLengths(br, d.mainLens[:lzx.NumChars]) ||
+			!d.readBitLengths(br, d.mainLens[lzx.NumChars:lzx.NumChars+d.numPositionSlots*8]) ||
+			!makeTable(d.mainLens[:lzx.NumChars+d.numPositionSlots*8], d.mainTable[:]) {
+			return ErrCorrupt
+		}
 
-		// Read lengths tree
-		d.readBitLengths(br, d.secLens[:])
-		// Make lengths decode table
-		makeTable(d.secLens[:], d.secTable[:])
+		if !d.readBitLengths(br, d.secLens[:]) || !makeTable(d.secLens[:], d.secTable[:]) {
+			return ErrCorrupt
+		}
+		if traceHook != nil && bytes.Count(d.secLens[:], []byte{0}) == len(d.secLens) {
+			trace("empty length tree")
+		}
+		trace([]string{lzx.BlockTypeVerbatim: "verbatim block", lzx.BlockTypeAligned: "aligned block"}[d.blockType])
 
-		// Main tree tells us if block can contain any E8 bytes
-		d.blockCanContainE8 = d.mainLens[0xe8] != 0
-	case blockTypeUncompressed:
+		// E8 bytes cannot appear in the output before the first E8 literal
+		if d.mainLens[0xe8] != 0 {
+			d.intelStarted = true
+		}
+	case lzx.BlockTypeUncompressed:
 		// There is 1-16 bits padding to align on a word boundary
 		if br.bitAvail == 0 {
 			br.peekBits(16)
+		}
+		if br.overrun() || br.compOffset+12 > len(br.comp) {
+			return ErrCorrupt
 		}
 		br.bitAvail = 0
 		br.bitBuf = 0
 
 		// Then we have a new set of R0,R1,R2 values
-		var tmp [12]byte
-		for i := range tmp {
-			tmp[i] = br.comp[br.compOffset]
-			br.compOffset++
+		for i := range d.repOff {
+			d.repOff[i] = int(binary.LittleEndian.Uint32(br.comp[br.compOffset:]))
+			br.compOffset += 4
 		}
-		d.repOff[0] = int(tmp[0]) | int(tmp[1])<<8 | int(tmp[2])<<16 | int(tmp[3])<<24
-		d.repOff[1] = int(tmp[4]) | int(tmp[5])<<8 | int(tmp[6])<<16 | int(tmp[7])<<24
-		d.repOff[2] = int(tmp[8]) | int(tmp[9])<<8 | int(tmp[10])<<16 | int(tmp[11])<<24
 
-		// Uncompressed blocks can always contain E8 bytes
-		d.blockCanContainE8 = true
+		d.intelStarted = true
+		trace("uncompressed block")
+		if d.blockSize%2 > 0 {
+			trace("odd uncompressed block")
+		}
 	default:
-		panic("invalid block type")
+		return ErrCorrupt
 	}
+
+	if br.overrun() {
+		return ErrCorrupt
+	}
+	return nil
 }
 
 // Read decompressed bytes from the current block into dec, returning the number of bytes written.
-func (d *Lzxd) readDecompressedBytes(br *bitReader, dec []byte) (runLength int) {
+func (d *Lzxd) readDecompressedBytes(br *bitReader, dec []byte) (runLength int, err error) {
 	// How many bytes can we decompress in this call?
-	// This cannot possibly wrap the window because the window size is a multiple of the chunk size
+	// Chunks never wrap around the end of the window
 	runLength = min(len(dec), d.blockRemSize)
 
 	// Where the run will be written in the window
@@ -224,76 +225,69 @@ func (d *Lzxd) readDecompressedBytes(br *bitReader, dec []byte) (runLength int) 
 	runEnd := runStart + runLength
 
 	switch d.blockType {
-	case blockTypeVerbatim, blockTypeAligned:
+	case lzx.BlockTypeVerbatim, lzx.BlockTypeAligned:
+		mainLens := d.mainLens[:lzx.NumChars+d.numPositionSlots*8]
 		for d.windowPos < runEnd {
-			sym := huffRead(br, d.mainLens[:256+d.numPositionSlots*8], d.mainTable[:])
-			if sym < 256 { // Literal
-				// Write to window
+			sym := huffRead(br, mainLens, d.mainTable[:])
+			if sym < lzx.NumChars { // Literal
 				d.window[d.windowPos] = byte(sym)
 				d.windowPos++
-			} else { // Match
-				sym -= 256
-
-				// Figure out match length
-				matchLength := sym & 7
-				if matchLength == 7 { // Need length footer
-					matchLength += huffRead(br, d.secLens[:], d.secTable[:])
-				}
-				matchLength += 2
-
-				// Figure out match offset
-				slot := sym >> 3
-				var matchOffset int
-				if slot < 3 {
-					matchOffset = d.repOff[slot]
-					d.repOff[slot] = d.repOff[0]
-					d.repOff[0] = matchOffset
-				} else {
-					extraBits := extraBits[slot]
-					var verbatimBits, alignedBits int
-					if d.blockType == blockTypeVerbatim || extraBits < 3 {
-						verbatimBits = br.getBits(extraBits)
-					} else {
-						verbatimBits = br.getBits(extraBits-3) * 8
-						alignedBits = huffRead(br, d.alignedLens[:], d.alignedTable[:])
-					}
-					matchOffset = basePosition[slot] - 2 + verbatimBits + alignedBits
-					d.repOff[2] = d.repOff[1]
-					d.repOff[1] = d.repOff[0]
-					d.repOff[0] = matchOffset
-				}
-
-				if matchOffset > d.windowPos {
-					if wrappedPos := matchOffset - d.windowPos; wrappedPos < matchLength {
-						// First part of source region is wrapped
-						d.copyMatchInterval(d.windowPos, d.windowSize-wrappedPos, wrappedPos)
-						// Second part is the start of the window
-						d.copyMatchInterval(d.windowPos+wrappedPos, 0, matchLength-wrappedPos)
-					} else {
-						// The entire source region is wrapped
-						d.copyMatchInterval(d.windowPos, d.windowSize-wrappedPos, matchLength)
-					}
-				} else {
-					// Source region is not wrapped
-					d.copyMatchInterval(d.windowPos, d.windowPos-matchOffset, matchLength)
-				}
-
-				d.windowPos += matchLength
+				continue
 			}
+			sym -= lzx.NumChars
+
+			matchLength := sym & 7
+			if matchLength == lzx.NumPrimaryLengths {
+				matchLength += huffRead(br, d.secLens[:], d.secTable[:])
+			}
+			matchLength += lzx.MinMatch
+
+			slot := sym >> 3
+			var matchOffset int
+			if slot < 3 {
+				matchOffset = d.repOff[slot]
+				d.repOff[slot] = d.repOff[0]
+				d.repOff[0] = matchOffset
+			} else {
+				extraBits := lzx.ExtraBits(slot)
+				var verbatimBits, alignedBits int
+				if d.blockType == lzx.BlockTypeVerbatim || extraBits < 3 {
+					verbatimBits = br.getBits(extraBits)
+				} else {
+					verbatimBits = br.getBits(extraBits-3) * 8
+					alignedBits = huffRead(br, d.alignedLens[:], d.alignedTable[:])
+				}
+				matchOffset = basePosition[slot] - 2 + verbatimBits + alignedBits
+				d.repOff[2] = d.repOff[1]
+				d.repOff[1] = d.repOff[0]
+				d.repOff[0] = matchOffset
+			}
+
+			// Matches never cross a chunk or block boundary
+			if matchLength > runEnd-d.windowPos {
+				return 0, ErrCorrupt
+			}
+
+			src := (d.windowPos - matchOffset) & (d.windowSize - 1)
+			if wrapLength := d.windowSize - src; wrapLength < matchLength {
+				// Source region wraps around the end of the window
+				d.copyMatchInterval(d.windowPos, src, wrapLength)
+				d.copyMatchInterval(d.windowPos+wrapLength, 0, matchLength-wrapLength)
+			} else {
+				d.copyMatchInterval(d.windowPos, src, matchLength)
+			}
+			d.windowPos += matchLength
 		}
-	case blockTypeUncompressed:
-		// Write to window
-		copy(d.window[d.windowPos:d.windowPos+runLength], br.comp[br.compOffset:])
+	case lzx.BlockTypeUncompressed:
+		if br.compOffset+runLength > len(br.comp) {
+			return 0, ErrCorrupt
+		}
+		copy(d.window[d.windowPos:runEnd], br.comp[br.compOffset:])
 		d.windowPos += runLength
 		br.compOffset += runLength
-	default:
-		panic("invalid block type")
 	}
 
-	// Copy to output
 	copy(dec, d.window[runStart:runEnd])
-
-	// We have decreased the remaining size of the current block by runLength
 	d.blockRemSize -= runLength
 
 	return
@@ -301,49 +295,43 @@ func (d *Lzxd) readDecompressedBytes(br *bitReader, dec []byte) (runLength int) 
 
 // Copy a match interval from src to dest of length l, handling overlap correctly
 func (d *Lzxd) copyMatchInterval(dest int, src int, l int) {
-	if src > dest+l || dest > src+l {
-		// No overlap, can use copy
+	if src >= dest+l || dest >= src+l {
 		copy(d.window[dest:dest+l], d.window[src:src+l])
 	} else {
-		// Overlap, need to copy byte-by-byte
-		for ; l > 0; l-- {
-			d.window[dest] = d.window[src]
-			dest++
-			src++
+		w := d.window[:max(dest, src)+l]
+		for i := range l {
+			w[dest+i] = w[src+i]
 		}
 	}
 }
 
-// Post-process a decompressed chunk for Intel E8 translation
 func (d *Lzxd) postProcessIntel(dec []byte) {
-	if d.intelOffset < 0x40000000 && len(dec) > 10 {
-		if d.blockCanContainE8 {
-			for i := 0; i < len(dec)-10; {
-				// Doing it this way because bytes.IndexByte is a built-in
-				// and much faster than searching in Go code.
-				distance := bytes.IndexByte(dec[i:len(dec)-10], 0xe8)
-				if distance < 0 { // No more E8
-					break
-				}
-				i += distance // Jump to E8
-
-				abs := int(dec[i+1]) | int(dec[i+2])<<8 |
-					int(dec[i+3])<<16 | int(dec[i+4])<<24
-				if abs >= -(d.intelOffset+i) && abs < d.intelFileSize {
-					var rel int
-					if abs >= 0 {
-						rel = abs - (d.intelOffset + i)
-					} else {
-						rel = abs + d.intelFileSize
-					}
-					dec[i+1] = byte(rel)
-					dec[i+2] = byte(rel >> 8)
-					dec[i+3] = byte(rel >> 16)
-					dec[i+4] = byte(rel >> 24)
-				}
-				i += 5
-			}
+	if d.intelFileSize == 0 || d.numChunks >= lzx.E8ChunkThreshold {
+		return
+	}
+	pos := d.intelPos
+	d.intelPos += uint32(len(dec))
+	if !d.intelStarted || len(dec) <= 10 {
+		return
+	}
+	for i := 0; i < len(dec)-10; {
+		// Doing it this way because bytes.IndexByte is a built-in
+		// and much faster than searching in Go code.
+		distance := bytes.IndexByte(dec[i:len(dec)-10], 0xe8)
+		if distance < 0 {
+			break
 		}
-		d.intelOffset += len(dec)
+		i += distance
+
+		abs := binary.LittleEndian.Uint32(dec[i+1:])
+		cur := pos + uint32(i)
+		if abs < d.intelFileSize {
+			binary.LittleEndian.PutUint32(dec[i+1:], abs-cur)
+			trace("e8 positive")
+		} else if -abs <= cur {
+			binary.LittleEndian.PutUint32(dec[i+1:], abs+d.intelFileSize)
+			trace("e8 negative")
+		}
+		i += 5
 	}
 }
